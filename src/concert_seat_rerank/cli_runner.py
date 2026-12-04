@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+from concert_seat_rerank.erratum_correction import ErratumError
 from concert_seat_rerank.http_gateway import create_boxoffice_server
 from concert_seat_rerank.ranker_app import ConcertRerankApp, RuntimeConfigPaths
 from concert_seat_rerank.seat_bias_estimator import StaleBiasVersionError
@@ -39,6 +40,19 @@ def build_cli_parser() -> argparse.ArgumentParser:
     p_bias.add_argument("--slot", type=int, required=True, help="Exposure slot index (>=1)")
     p_bias.add_argument("--propensity", type=float, required=True, help="Updated slot propensity in (0, 1]")
     p_bias.add_argument("--operator", default="cli_ops", help="Operator identity")
+
+    p_err = sub.add_parser("apply-erratum", help="Apply an idempotent position-tendency curve correction order")
+    p_err.add_argument("--order-id", required=True, help="Unique erratum work-order id; retries apply only once")
+    p_err.add_argument("--expected-version", type=int, required=True, help="Active model version the correction is based on")
+    p_err.add_argument("--slot", type=int, required=True, help="Exposure slot whose weight was wrong")
+    p_err.add_argument("--propensity", type=float, required=True, help="Corrected slot propensity in (0, 1]")
+    p_err.add_argument("--operator", default="cli_erratum_ops", help="Operator identity")
+
+    p_verdict = sub.add_parser("receipt-verdict", help="Judge how far an existing rerank receipt stays usable")
+    p_verdict.add_argument("--run-id", required=True, help="Rerank run / receipt id to evaluate")
+
+    p_replay = sub.add_parser("receipt-replay", help="Replay an old run's seat order and IPS debiasing basis")
+    p_replay.add_argument("--run-id", required=True, help="Rerank run / receipt id to replay")
 
     sub.add_parser("check-traps", help="Execute built-in dirty-data and trap resilience verification")
 
@@ -89,6 +103,39 @@ def main(argv: Sequence[str] | None = None) -> int:
         except StaleBiasVersionError as exc:
             _print_json({"ok": False, **exc.serialize()})
             return 3
+
+    if args.action == "apply-erratum":
+        try:
+            order = app.apply_erratum(
+                order_id=args.order_id,
+                expected_version=args.expected_version,
+                slot_updates={args.slot: args.propensity},
+                updated_by=args.operator,
+            )
+            _print_json({"ok": True, "erratum_order": order})
+            return 0
+        except StaleBiasVersionError as exc:
+            _print_json({"ok": False, **exc.serialize()})
+            return 3
+        except ErratumError as exc:
+            _print_json({"ok": False, **exc.serialize()})
+            return 6
+
+    if args.action == "receipt-verdict":
+        try:
+            _print_json({"ok": True, "verdict": app.evaluate_receipt(args.run_id)})
+            return 0
+        except ErratumError as exc:
+            _print_json({"ok": False, **exc.serialize()})
+            return 6
+
+    if args.action == "receipt-replay":
+        try:
+            _print_json({"ok": True, "replay": app.replay_old_run(args.run_id)})
+            return 0
+        except ErratumError as exc:
+            _print_json({"ok": False, **exc.serialize()})
+            return 6
 
     if args.action == "check-traps":
         report = app.verify_all_traps()

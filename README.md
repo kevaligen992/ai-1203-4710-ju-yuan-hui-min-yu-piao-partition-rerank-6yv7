@@ -9,7 +9,7 @@
 - Python 3.11+ 纯标准库实现，无第三方依赖。
 - 本地持久化基于 SQLite WAL 模式，HTTP 接口基于 `ThreadingHTTPServer`，容器内监听 `8000` 并通过 `compose.yaml` 映射至宿主机 `18329`。
 
-## 业务子包（7 个独立模块）
+## 业务子包（8 个独立模块）
 
 1. `showtime_pool_ingest`：余票池接入、混用 `Z` 与 `+08:00` 时区统一归一至 UTC 15 分钟倒计时桶，以及缺失时区/超期/非法定价票据隔离。
 2. `seat_bias_estimator`：历史曝光位次倾向估计与 IPS 逆倾向去偏权重版本注册表，通过乐观锁拒绝陈旧版本覆盖。
@@ -18,6 +18,7 @@
 5. `tier_diversity_packer`：时效、视线与惠民折扣三路异构得分的 RRF + 分位数无尺度校准融合、IPS 位置去偏、价档/楼层多样性配额封顶与空集安全评测。
 6. `quota_conservation`：采用最大余额法（Hamilton Method）分配惠民补贴预算与席位配额，附带精确守恒断言消除舍入尾差。
 7. `boxoffice_trace`：绑定开演倒计时快照摘要、位置倾向模型版本与配额守恒状态的 SQLite WAL 台账及 SHA-256 原子 JSON 导出。
+8. `erratum_correction`：位置倾向曲线勘误工单幂等受理、勘误/重排并发版本栅栏、重排回执沿用范围裁决（按楼层判定可沿用/作废票号）与旧单 IPS 去偏依据复现。
 
 ## 常用 CLI 命令
 
@@ -41,6 +42,16 @@ PYTHONPATH=src python3 -m concert_seat_rerank --db /tmp/boxoffice.db dump-ledger
 
 # 6. 启动 HTTP 服务
 PYTHONPATH=src python3 -m concert_seat_rerank --db /tmp/boxoffice.db serve --host 0.0.0.0 --port 8000
+
+# 7. 受理位置倾向曲线勘误工单（同 order-id 重试只生效一次，返回 DUPLICATE_IGNORED）
+PYTHONPATH=src python3 -m concert_seat_rerank --db /tmp/boxoffice.db apply-erratum \
+  --order-id ERR-2026-001 --expected-version 5 --slot 8 --propensity 0.95 --operator erratum_ops
+
+# 8. 裁决某张重排回执勘误后还能沿用到什么范围（可沿用/作废票号、各楼层裁决）
+PYTHONPATH=src python3 -m concert_seat_rerank --db /tmp/boxoffice.db receipt-verdict --run-id BOX-XXXX
+
+# 9. 回查旧单：用历史曲线快照复现当时席位顺序与 IPS 去偏依据
+PYTHONPATH=src python3 -m concert_seat_rerank --db /tmp/boxoffice.db receipt-replay --run-id BOX-XXXX
 ```
 
 ## HTTP 接口说明
@@ -51,6 +62,9 @@ PYTHONPATH=src python3 -m concert_seat_rerank --db /tmp/boxoffice.db serve --hos
 - `GET /api/v1/runs?limit=10`：查询近期重排运行记录。
 - `POST /api/v1/rerank`：触发临近开演余票精排重排并写入台账。
 - `POST /api/v1/propensity/publish`：携带 `expected_version` 发布新位置倾向曲线（版本冲突返回 HTTP 409）。
+- `POST /api/v1/erratum/apply`：受理勘误工单（`order_id` 幂等，重复提交不重复生效；`expected_version` 陈旧返回 HTTP 409）。
+- `GET /api/v1/receipts/verdict?run_id=...`：裁决历史重排回执勘误后的沿用范围，返回 `FULLY_USABLE`/`PARTIALLY_USABLE`/`SUPERSEDED`、可沿用与作废票号、各楼层新旧席位顺序及勘误后重排顺序。
+- `GET /api/v1/receipts/replay?run_id=...`：凭历史曲线快照复现旧单席位顺序与每席位 IPS 去偏依据，并返回 `replay_matches_receipt` 核对结果。
 - `POST /api/v1/traps/verify`：触发内置陷阱与边界核验。
 
 ## 测试与容器运行

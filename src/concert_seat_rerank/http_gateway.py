@@ -6,7 +6,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
-from concert_seat_rerank.boxoffice_trace import BoxOfficeTraceError
+from concert_seat_rerank.boxoffice_trace import BoxOfficeTraceError, RerankCommitGuardError
+from concert_seat_rerank.erratum_correction import ErratumError
 from concert_seat_rerank.quota_conservation import QuotaAllocationError
 from concert_seat_rerank.ranker_app import ConcertRerankApp, RuntimeConfigPaths
 from concert_seat_rerank.seat_bias_estimator import BiasRegistryError, StaleBiasVersionError
@@ -28,6 +29,9 @@ class BoxOfficeRouter:
             ("GET", "/api/v1/runs"): self._recent_runs,
             ("POST", "/api/v1/rerank"): self._post_rerank,
             ("POST", "/api/v1/propensity/publish"): self._post_publish_bias,
+            ("POST", "/api/v1/erratum/apply"): self._post_apply_erratum,
+            ("GET", "/api/v1/receipts/verdict"): self._get_receipt_verdict,
+            ("GET", "/api/v1/receipts/replay"): self._get_receipt_replay,
             ("POST", "/api/v1/traps/verify"): self._post_verify_traps,
         }
 
@@ -53,9 +57,12 @@ class BoxOfficeRouter:
             return fn(payload or {}, query)
         except StaleBiasVersionError as exc:
             return HTTPStatus.CONFLICT, {"ok": False, **exc.serialize()}
+        except RerankCommitGuardError as exc:
+            return HTTPStatus.CONFLICT, {"ok": False, **exc.serialize()}
         except (
             TicketIngestError,
             BiasRegistryError,
+            ErratumError,
             UrgencyError,
             SightlineScorerError,
             QuotaAllocationError,
@@ -126,6 +133,56 @@ class BoxOfficeRouter:
             updated_by=str(body.get("updated_by", "api_operator")),
         )
         return HTTPStatus.OK, {"ok": True, "bias_model": snap}
+
+    def _post_apply_erratum(self, body: dict[str, object], _q: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
+        order_id = body.get("order_id")
+        if not isinstance(order_id, str) or not order_id.strip():
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error_code": "MISSING_ERRATUM_ORDER_ID",
+                "message": "A non-empty erratum work-order id is required for idempotent application",
+            }
+        if "expected_version" not in body:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error_code": "MISSING_EXPECTED_VERSION",
+                "message": "expected_version is required for optimistic locking",
+            }
+        raw_updates = body.get("slot_updates")
+        if not isinstance(raw_updates, dict) or not raw_updates:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error_code": "MISSING_SLOT_UPDATES",
+                "message": "slot_updates must be a non-empty map of exposure slot to corrected propensity",
+            }
+        slot_updates = {int(k): float(v) for k, v in raw_updates.items()}
+        order = self.app.apply_erratum(
+            order_id=order_id.strip(),
+            expected_version=int(body["expected_version"]),
+            slot_updates=slot_updates,
+            updated_by=str(body.get("updated_by", "erratum_api")),
+        )
+        return HTTPStatus.OK, {"ok": True, "erratum_order": order}
+
+    def _get_receipt_verdict(self, _body: dict[str, object], query: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
+        run_id = query.get("run_id", [""])[0].strip()
+        if not run_id:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error_code": "MISSING_RUN_ID",
+                "message": "run_id query parameter is required",
+            }
+        return HTTPStatus.OK, {"ok": True, "verdict": self.app.evaluate_receipt(run_id)}
+
+    def _get_receipt_replay(self, _body: dict[str, object], query: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
+        run_id = query.get("run_id", [""])[0].strip()
+        if not run_id:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error_code": "MISSING_RUN_ID",
+                "message": "run_id query parameter is required",
+            }
+        return HTTPStatus.OK, {"ok": True, "replay": self.app.replay_old_run(run_id)}
 
     def _post_verify_traps(self, _body: dict[str, object], _q: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
         report = self.app.verify_all_traps()

@@ -3,6 +3,7 @@ from .types import (
     BoxOfficeTraceError,
     ExportSealReceipt,
     RankingLedgerEntry,
+    RerankCommitGuardError,
     TraceOverview,
 )
 
@@ -11,6 +12,7 @@ __all__ = [
     "BoxOfficeTraceLedger",
     "ExportSealReceipt",
     "RankingLedgerEntry",
+    "RerankCommitGuardError",
     "TraceOverview",
     "compute_envelope_sha256",
     "verify_trace_export",

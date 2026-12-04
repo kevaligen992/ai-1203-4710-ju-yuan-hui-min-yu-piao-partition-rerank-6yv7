@@ -179,6 +179,70 @@ class VenueStateStore:
         finally:
             conn.close()
 
+    def fetch_active_bias_snapshot(self) -> BiasModelSnapshot | None:
+        conn = self._connect()
+        try:
+            probe = conn.execute("SELECT COUNT(*) FROM propensity_active_state WHERE slot_key = 1").fetchone()
+            if int(probe[0]) == 0:
+                return None
+        finally:
+            conn.close()
+        return self.fetch_propensity_registry().snapshot()
+
+    def fetch_active_bias_version(self) -> int:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT model_version FROM propensity_active_state WHERE slot_key = 1"
+            ).fetchone()
+            return int(row["model_version"]) if row is not None else 0
+        finally:
+            conn.close()
+
+    def replace_active_bias_snapshot(self, snapshot: BiasModelSnapshot) -> None:
+        """Persist an already-computed curve revision (used by the erratum workflow)."""
+        conn = self._connect()
+        try:
+            with conn:
+                self._write_active_bias_snapshot(conn, snapshot)
+        finally:
+            conn.close()
+
+    def write_active_bias_snapshot_on_connection(
+        self,
+        conn: sqlite3.Connection,
+        snapshot: BiasModelSnapshot,
+    ) -> None:
+        """Write within an externally owned transaction (same SQLite writer)."""
+        self._write_active_bias_snapshot(conn, snapshot)
+
+    @staticmethod
+    def _write_active_bias_snapshot(conn: sqlite3.Connection, snapshot: BiasModelSnapshot) -> None:
+        cursor = conn.execute(
+            """
+            UPDATE propensity_active_state
+            SET model_version = ?, updated_by = ?, updated_at = ?,
+                decay_gamma = ?, min_propensity = ?, slots_json = ?
+            WHERE slot_key = 1
+            """,
+            (
+                snapshot.model_version,
+                snapshot.updated_by,
+                snapshot.updated_at,
+                snapshot.decay_gamma,
+                snapshot.min_propensity,
+                json.dumps(
+                    {str(k): v for k, v in snapshot.slot_propensities},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise sqlite3.IntegrityError(
+                "propensity_active_state missing; initialize pool before applying erratum"
+            )
+
     def commit_propensity_revision(
         self,
         *,

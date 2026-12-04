@@ -2,11 +2,25 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from decimal import Decimal
 from pathlib import Path
 from typing import Mapping, NamedTuple, Sequence
 
-from concert_seat_rerank.boxoffice_trace import BoxOfficeTraceLedger, verify_trace_export
+from concert_seat_rerank.boxoffice_trace import (
+    BoxOfficeTraceLedger,
+    RerankCommitGuardError,
+    verify_trace_export,
+)
+from concert_seat_rerank.erratum_correction import (
+    ErratumError,
+    ErratumOrderStatus,
+    affected_scope_from_slots,
+    build_receipt_verdict,
+    registry_from_snapshot,
+    replay_receipt,
+    validate_slot_updates,
+)
 from concert_seat_rerank.quota_conservation import (
     allocate_decimal_budget,
     allocate_integer_quota,
@@ -37,6 +51,9 @@ from concert_seat_rerank.urgency_decay_model import (
     score_pool_urgency,
 )
 from concert_seat_rerank.venue_store import VenueStateStore
+
+# Bounded retries when an erratum bumps the curve while a rerank is in flight.
+MAX_RERANK_VERSION_RETRIES = 5
 
 
 class RuntimeConfigPaths(NamedTuple):
@@ -72,6 +89,10 @@ class ConcertRerankApp:
         self.ledger = BoxOfficeTraceLedger(paths.db_path)
         self._policy = self._load_json(paths.config_dir / "rerank_policy.json")
         self._venue_cfg = self._load_json(paths.config_dir / "venue_quotas.json")
+        # Serializes the "read active curve -> compute -> commit ledger" critical
+        # section against erratum application. The DB version fence is the
+        # authoritative guard; this lock removes wasted retries and in-memory races.
+        self._curve_lock = threading.RLock()
 
     @staticmethod
     def _load_json(path: Path) -> dict[str, object]:
@@ -131,48 +152,10 @@ class ConcertRerankApp:
         )
         return scorer, cal_report
 
-    def run_rerank(
-        self,
-        *,
-        raw_tickets: Sequence[Mapping[str, object]] | None = None,
-        reference_iso: str | None = None,
-        top_k: int = 8,
-        strict_caps: bool = True,
-    ) -> dict[str, object]:
-        self._ensure_ready()
-        stored_ref, venue_name, stored_tickets = self.store.fetch_ticket_pool_doc()
-        tickets_input = list(raw_tickets) if raw_tickets is not None else stored_tickets
-        ref_time = reference_iso or stored_ref
-
-        bucket_min = int(self._policy.get("bucket_minutes", 15))
-        valid_tiers = frozenset(self._venue_cfg.get("valid_tiers", DEFAULT_TIERS))
-        valid_floors = frozenset(self._venue_cfg.get("valid_floors", DEFAULT_FLOORS))
-
-        ingest_res = ingest_ticket_pool(
-            tickets_input,
-            reference_iso=ref_time,
-            bucket_minutes=bucket_min,
-            valid_tiers=valid_tiers,
-            valid_floors=valid_floors,
-        )
-
-        urg_section = self._policy.get("urgency")
-        urg_cfg = UrgencyConfig(
-            half_life_minutes=float(urg_section.get("half_life_minutes", 90.0)) if isinstance(urg_section, Mapping) else 90.0,
-            softmax_temperature=float(urg_section.get("softmax_temperature", 1.1)) if isinstance(urg_section, Mapping) else 1.1,
-            scarcity_slope=float(urg_section.get("scarcity_slope", 1.6)) if isinstance(urg_section, Mapping) else 1.6,
-        )
-        urgency_out = score_pool_urgency(ingest_res.accepted, config=urg_cfg)
-
-        sight_scorer, calibration_summary = self._build_sightline_scorer()
-        sight_batch = sight_scorer.score_tickets(ingest_res.accepted)
-
-        bias_registry = self.store.fetch_propensity_registry()
-        bias_snap = bias_registry.snapshot()
-
+    def _build_packer_config(self) -> PackerConfig:
         pack_section = self._policy.get("packer")
         ch_w = pack_section.get("channel_weights", {}) if isinstance(pack_section, Mapping) else {}
-        packer_cfg = PackerConfig(
+        return PackerConfig(
             rrf_k=int(pack_section.get("rrf_k", 25)) if isinstance(pack_section, Mapping) else 25,
             quantile_alpha=float(pack_section.get("quantile_alpha", 0.40)) if isinstance(pack_section, Mapping) else 0.40,
             urgency_weight=float(ch_w.get("urgency", 0.36)) if isinstance(ch_w, Mapping) else 0.36,
@@ -186,7 +169,42 @@ class ConcertRerankApp:
                 else True
             ),
         )
-        packer = TierDiversityPacker(packer_cfg)
+
+    def _build_urgency_config(self) -> UrgencyConfig:
+        urg_section = self._policy.get("urgency")
+        return UrgencyConfig(
+            half_life_minutes=float(urg_section.get("half_life_minutes", 90.0)) if isinstance(urg_section, Mapping) else 90.0,
+            softmax_temperature=float(urg_section.get("softmax_temperature", 1.1)) if isinstance(urg_section, Mapping) else 1.1,
+            scarcity_slope=float(urg_section.get("scarcity_slope", 1.6)) if isinstance(urg_section, Mapping) else 1.6,
+        )
+
+    def _compute_rerank(
+        self,
+        *,
+        tickets_input: Sequence[Mapping[str, object]],
+        ref_time: str,
+        top_k: int,
+        strict_caps: bool,
+        bias_registry,
+    ):
+        """Pure rerank computation against a caller-supplied curve registry."""
+        bucket_min = int(self._policy.get("bucket_minutes", 15))
+        valid_tiers = frozenset(self._venue_cfg.get("valid_tiers", DEFAULT_TIERS))
+        valid_floors = frozenset(self._venue_cfg.get("valid_floors", DEFAULT_FLOORS))
+
+        ingest_res = ingest_ticket_pool(
+            tickets_input,
+            reference_iso=ref_time,
+            bucket_minutes=bucket_min,
+            valid_tiers=valid_tiers,
+            valid_floors=valid_floors,
+        )
+        urgency_out = score_pool_urgency(ingest_res.accepted, config=self._build_urgency_config())
+
+        sight_scorer, calibration_summary = self._build_sightline_scorer()
+        sight_batch = sight_scorer.score_tickets(ingest_res.accepted)
+
+        packer = TierDiversityPacker(self._build_packer_config())
         rerank_out = packer.rerank_and_pack(
             tickets=ingest_res.accepted,
             urgency_items=urgency_out.items,
@@ -210,26 +228,64 @@ class ConcertRerankApp:
             tier_weights,
             campaign_id=str(campaign.get("campaign_id", "CULTURE-SUBSIDY")),
         )
+        return ingest_res, calibration_summary, rerank_out, budget_plan, quota_plan
 
-        ledger_entry = self.ledger.append_rerank_run(
-            reference_utc_iso=ingest_res.reference_utc_iso,
-            pool_digest=ingest_res.pool_digest,
-            bias_snapshot=bias_snap,
-            rerank_outcome=rerank_out,
-            budget_plan=budget_plan,
-            quota_plan=quota_plan,
-            quarantined_count=len(ingest_res.quarantined),
-        )
-        return {
-            "venue_name": venue_name,
-            "run_id": ledger_entry.run_id,
-            "ingest": ingest_res.as_record(),
-            "calibration": calibration_summary,
-            "bias_model": bias_snap.as_record(),
-            "rerank": rerank_out.as_record(),
-            "budget_allocation": budget_plan.as_record(),
-            "quota_allocation": quota_plan.as_record(),
-        }
+    def run_rerank(
+        self,
+        *,
+        raw_tickets: Sequence[Mapping[str, object]] | None = None,
+        reference_iso: str | None = None,
+        top_k: int = 8,
+        strict_caps: bool = True,
+    ) -> dict[str, object]:
+        self._ensure_ready()
+        stored_ref, venue_name, stored_tickets = self.store.fetch_ticket_pool_doc()
+        tickets_input = list(raw_tickets) if raw_tickets is not None else stored_tickets
+        ref_time = reference_iso or stored_ref
+
+        last_guard: RerankCommitGuardError | None = None
+        with self._curve_lock:
+            for _attempt in range(MAX_RERANK_VERSION_RETRIES):
+                bias_registry = self.store.fetch_propensity_registry()
+                bias_snap = bias_registry.snapshot()
+                ingest_res, calibration_summary, rerank_out, budget_plan, quota_plan = self._compute_rerank(
+                    tickets_input=tickets_input,
+                    ref_time=ref_time,
+                    top_k=top_k,
+                    strict_caps=strict_caps,
+                    bias_registry=bias_registry,
+                )
+                try:
+                    ledger_entry = self.ledger.append_rerank_run_guarded(
+                        observed_bias_version=bias_snap.model_version,
+                        reference_utc_iso=ingest_res.reference_utc_iso,
+                        pool_digest=ingest_res.pool_digest,
+                        bias_snapshot=bias_snap,
+                        rerank_outcome=rerank_out,
+                        budget_plan=budget_plan,
+                        quota_plan=quota_plan,
+                        quarantined_count=len(ingest_res.quarantined),
+                        ticket_snapshot=tickets_input,
+                        top_k=top_k,
+                        strict_caps=strict_caps,
+                    )
+                except RerankCommitGuardError as exc:
+                    # An erratum landed mid-rerank: recompute against the fresh curve
+                    # so a recommendation issued after the correction never uses stale weights.
+                    last_guard = exc
+                    continue
+                return {
+                    "venue_name": venue_name,
+                    "run_id": ledger_entry.run_id,
+                    "ingest": ingest_res.as_record(),
+                    "calibration": calibration_summary,
+                    "bias_model": bias_snap.as_record(),
+                    "rerank": rerank_out.as_record(),
+                    "budget_allocation": budget_plan.as_record(),
+                    "quota_allocation": quota_plan.as_record(),
+                }
+        assert last_guard is not None
+        raise last_guard
 
     def publish_propensity(
         self,
@@ -241,15 +297,168 @@ class ConcertRerankApp:
         updated_by: str = "boxoffice_ops",
     ) -> dict[str, object]:
         self._ensure_ready()
-        snap = self.store.commit_propensity_revision(
-            expected_version=expected_version,
-            slot_updates=slot_updates,
-            decay_gamma=decay_gamma,
-            min_propensity=min_propensity,
-            updated_by=updated_by,
-        )
-        self.ledger.archive_bias_snapshot(snap)
+        with self._curve_lock:
+            snap = self.store.commit_propensity_revision(
+                expected_version=expected_version,
+                slot_updates=slot_updates,
+                decay_gamma=decay_gamma,
+                min_propensity=min_propensity,
+                updated_by=updated_by,
+            )
+            self.ledger.archive_bias_snapshot(snap)
         return snap.as_record()
+
+    def apply_erratum(
+        self,
+        *,
+        order_id: str,
+        expected_version: int,
+        slot_updates: Mapping[int, float],
+        updated_by: str = "erratum_ops",
+    ) -> dict[str, object]:
+        """Apply a position-tendency curve correction work order (idempotent).
+
+        Retrying the same ``order_id`` returns the original result and never bumps
+        the model version a second time. The affected floors/tickets are derived
+        from the corrected exposure slots against the current ticket pool.
+        """
+        self._ensure_ready()
+        validated = validate_slot_updates(slot_updates)
+        _stored_ref, _venue, tickets = self.store.fetch_ticket_pool_doc()
+        slot_by_ticket = {str(t["ticket_id"]): int(t.get("exposure_slot", 1)) for t in tickets}
+        floor_by_ticket = {str(t["ticket_id"]): str(t.get("floor", "")) for t in tickets}
+        affected_floors, affected_tickets = affected_scope_from_slots(
+            validated,
+            floor_by_ticket=floor_by_ticket,
+            slot_by_ticket=slot_by_ticket,
+        )
+
+        with self._curve_lock:
+            order = self.ledger.apply_erratum_order(
+                order_id=order_id,
+                expected_version=expected_version,
+                slot_updates=validated,
+                affected_floors=affected_floors,
+                affected_ticket_ids=affected_tickets,
+                active_snapshot_provider=self.store.fetch_active_bias_snapshot,
+                active_snapshot_writer=self.store.write_active_bias_snapshot_on_connection,
+                applied_by=updated_by,
+            )
+        return order.as_record()
+
+    @staticmethod
+    def _extract_ranked_ids(run_payload: Mapping[str, object] | None) -> list[str]:
+        if not isinstance(run_payload, Mapping):
+            return []
+        nested = run_payload.get("payload")
+        rerank_block: Mapping[str, object] = {}
+        if isinstance(nested, Mapping) and isinstance(nested.get("rerank"), Mapping):
+            rerank_block = nested["rerank"]  # type: ignore[assignment]
+        elif isinstance(run_payload.get("rerank"), Mapping):
+            rerank_block = run_payload["rerank"]  # type: ignore[assignment]
+        seats = rerank_block.get("ranked_seats", ())
+        return [str(seat["ticket_id"]) for seat in seats] if isinstance(seats, (list, tuple)) else []
+
+    def evaluate_receipt(self, run_id: str) -> dict[str, object]:
+        """Decide how far an existing rerank receipt survives the current curve.
+
+        Recomputes the recommendation against the active (post-erratum) curve and
+        compares per-floor seat order. Untouched floors stay fully usable; on a
+        touched floor only the rank-identical prefix remains usable, so the box
+        office can keep listing those seats without halting the whole batch.
+        """
+        self._ensure_ready()
+        basis = self.ledger.fetch_rerank_receipt_basis(run_id)
+        if basis is None:
+            raise ErratumError("RECEIPT_NOT_FOUND", f"No rerank receipt basis found for run {run_id}")
+
+        receipt_version = int(basis["bias_model_version"])
+        with self._curve_lock:
+            active_snap = self.store.fetch_active_bias_snapshot()
+            if active_snap is None:  # pragma: no cover - guarded by _ensure_ready
+                raise ErratumError("BIAS_STATE_MISSING", "Propensity model is not initialized")
+            active_version = active_snap.model_version
+            erratum_orders = self.ledger.list_erratum_orders_since(receipt_version)
+            erratum_ids = [o.order_id for o in erratum_orders if o.status is ErratumOrderStatus.APPLIED]
+            affected_floors = sorted({f for o in erratum_orders for f in o.affected_floors})
+
+            old_payload = self.ledger.fetch_run(run_id) or {}
+            old_ranked = self._extract_ranked_ids(old_payload)
+
+            if active_version == receipt_version:
+                verdict = build_receipt_verdict(
+                    run_id=run_id,
+                    receipt_bias_version=receipt_version,
+                    active_bias_version=active_version,
+                    old_ranked_ticket_ids=old_ranked,
+                    corrected_ranked_ticket_ids=old_ranked,
+                    floor_by_ticket=basis["floor_by_ticket"],
+                    affected_floors=(),
+                    erratum_order_ids=erratum_ids,
+                )
+            else:
+                active_registry = registry_from_snapshot(active_snap)
+                _ingest, _cal, rerank_out, _budget, _quota = self._compute_rerank(
+                    tickets_input=basis["ticket_snapshot"],
+                    ref_time=str(basis["reference_utc_iso"]),
+                    top_k=int(basis["top_k"]),
+                    strict_caps=bool(basis["strict_caps"]),
+                    bias_registry=active_registry,
+                )
+                corrected_ranked = [s.ticket_id for s in rerank_out.ranked_seats]
+                verdict = build_receipt_verdict(
+                    run_id=run_id,
+                    receipt_bias_version=receipt_version,
+                    active_bias_version=active_version,
+                    old_ranked_ticket_ids=old_ranked,
+                    corrected_ranked_ticket_ids=corrected_ranked,
+                    floor_by_ticket=basis["floor_by_ticket"],
+                    affected_floors=affected_floors,
+                    erratum_order_ids=erratum_ids,
+                )
+        return verdict.as_record()
+
+    def replay_old_run(self, run_id: str) -> dict[str, object]:
+        """Reproduce an old run's seat order and IPS debiasing basis from the ledger.
+
+        Loads the archived curve snapshot captured at the run's model version and
+        recomputes every selected seat's propensity / IPS multiplier, then verifies
+        the reproduced ranking and multipliers match the sealed ledger record.
+        """
+        self._ensure_ready()
+        basis = self.ledger.fetch_rerank_receipt_basis(run_id)
+        if basis is None:
+            raise ErratumError("RECEIPT_NOT_FOUND", f"No rerank receipt basis found for run {run_id}")
+        receipt_version = int(basis["bias_model_version"])
+        snapshot = self.ledger.fetch_archived_snapshot(receipt_version)
+        if snapshot is None:
+            raise ErratumError(
+                "ARCHIVED_SNAPSHOT_MISSING",
+                f"Archived propensity v{receipt_version} required to replay run {run_id} is missing",
+            )
+
+        old_payload = self.ledger.fetch_run(run_id) or {}
+        archived_order = self._extract_ranked_ids(old_payload)
+
+        replay_registry = registry_from_snapshot(snapshot)
+        _ingest, _cal, rerank_out, _budget, _quota = self._compute_rerank(
+            tickets_input=basis["ticket_snapshot"],
+            ref_time=str(basis["reference_utc_iso"]),
+            top_k=int(basis["top_k"]),
+            strict_caps=bool(basis["strict_caps"]),
+            bias_registry=replay_registry,
+        )
+        reproduced = [s.ticket_id for s in rerank_out.ranked_seats]
+        report = replay_receipt(
+            run_id=run_id,
+            archived_ranked_ticket_ids=archived_order,
+            archived_ips_by_ticket=basis["ranked_ips"],
+            slot_by_ticket=basis["slot_by_ticket"],
+            floor_by_ticket=basis["floor_by_ticket"],
+            snapshot=snapshot,
+            reproduced_ranked_ticket_ids=reproduced,
+        )
+        return report.as_record()
 
     def export_ledger_snapshot(self, output_path: str | Path) -> dict[str, object]:
         self._ensure_ready()

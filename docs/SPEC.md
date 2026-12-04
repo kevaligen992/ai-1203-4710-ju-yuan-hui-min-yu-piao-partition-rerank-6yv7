@@ -44,6 +44,10 @@
 4. `calibration_holdout_state`：存储视线声学留出校准集与分布内均值/标准差基准。
 5. `boxoffice_rerank_runs`：排单台账主表，记录 `run_id`、`reference_utc_iso`、`pool_digest`、`bias_model_version`、`bias_model_digest`、`policy_digest`、`budget_conserved`、`quota_conserved` 与完整排序回执。
 6. `propensity_version_archive`：按 `model_version` 主键归档历史位置倾向快照。
+7. `erratum_work_orders`：勘误工单表，`order_id` 主键保证同一工单重试只生效一次；记录勘误前后版本/摘要、修正位次曲线、受影响楼层与票号、生效时刻与操作人。
+8. `rerank_receipt_basis`：重排回执复现基表，按 `run_id` 主键持久化票池快照、票号→楼层/位次映射、各入选席位 IPS 乘数、策略摘要与归桶参数，支撑勘误后回查旧单时复现当时席位顺序与去偏依据。
+
+勘误受理与重排落库均在 `BEGIN IMMEDIATE` 单写事务内完成：勘误一次性原子推进 `propensity_active_state`、写入 `propensity_version_archive` 与 `erratum_work_orders`；重排以 `WHERE 活跃模型版本 == 观测版本` 作版本栅栏，栅栏失败交由应用层有界重试。
 
 ## 3. 核心业务不变量
 
@@ -53,3 +57,7 @@
 4. **融合无尺度与多样性封顶**：任一通道得分放大常数倍不改变融合排序；开启严格封顶时输出中每个价档不超过 `max_per_tier`、每个楼层不超过 `max_per_floor`。
 5. **配额精确守恒**：所有补贴金额分摊之和恒等于 `total_budget_cny`，所有席位配额分摊之和恒等于 `total_quota_tickets`。
 6. **台账原子导出**：JSON 导出先写入同目录临时文件并执行 `fsync`，再经 `os.replace` 原子切换，并通过 `sha256_seal` 验证内容未被篡改。
+7. **勘误幂等只生效一次**：同一 `order_id` 的勘误工单重复提交返回 `DUPLICATE_IGNORED`，位置倾向 `model_version` 不二次递增；陈旧 `expected_version` 仍按不变量 2 返回 `BIAS_VERSION_CONFLICT`。
+8. **勘误/重排并发版本栅栏**：勘误生效后发出的新推荐不得沿用错误权重。重排临界区由进程内 `RLock` 串行化，落库再以活跃版本栅栏校验，若期间曲线已被勘误推进则按最新曲线重算（有界重试），台账中每条排单的 `bias_model_version` 必等于提交时刻的活跃版本。
+9. **回执沿用范围可裁决**：勘误后对历史重排单按楼层比对勘误前后席位顺序，输出 `FULLY_USABLE` / `PARTIALLY_USABLE` / `SUPERSEDED` 与可沿用、作废票号清单；未受影响楼层整段沿用，受影响楼层仅沿用最长同名次前缀，避免临开演停用整批票。
+10. **旧单可复现**：凭 `propensity_version_archive` 的历史曲线快照与 `rerank_receipt_basis` 重放，必须复现旧单当时的席位顺序与每席位 IPS 去偏依据，`replay_matches_receipt=true`。

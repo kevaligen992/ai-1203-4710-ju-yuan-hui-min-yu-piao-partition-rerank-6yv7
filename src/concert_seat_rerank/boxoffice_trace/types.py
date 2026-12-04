@@ -13,6 +13,26 @@ class BoxOfficeTraceError(RuntimeError):
         return {"error_code": self.code, "message": self.message}
 
 
+class RerankCommitGuardError(BoxOfficeTraceError):
+    """Raised when the propensity curve changed while a rerank was in flight."""
+
+    def __init__(self, *, observed_version: int, active_version: int) -> None:
+        super().__init__(
+            "RERANK_VERSION_FENCED",
+            f"Rerank computed on bias v{observed_version} but active version is v{active_version}; retry required",
+        )
+        self.observed_version = observed_version
+        self.active_version = active_version
+
+    def serialize(self) -> dict[str, str]:
+        return {
+            "error_code": self.code,
+            "message": self.message,
+            "observed_version": str(self.observed_version),
+            "active_version": str(self.active_version),
+        }
+
+
 class RankingLedgerEntry(NamedTuple):
     run_id: str
     recorded_at: str
